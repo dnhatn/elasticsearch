@@ -10,6 +10,7 @@ import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.tasks.CancellableTask;
@@ -34,6 +35,8 @@ final class TsidPrefixHistogramNodeRequest extends AbstractTransportRequest
     final long minTimestamp;
     final long maxTimestamp;
     final long bucketMillis;
+    final List<String> metricFields;
+    @Nullable
     final QueryBuilder filter;
 
     TsidPrefixHistogramNodeRequest(TsidPrefixHistogramRequest request, List<ShardId> shardIds) {
@@ -43,6 +46,7 @@ final class TsidPrefixHistogramNodeRequest extends AbstractTransportRequest
         this.minTimestamp = request.minTimestamp;
         this.maxTimestamp = request.maxTimestamp;
         this.bucketMillis = request.bucketMillis;
+        this.metricFields = request.metricFields;
         this.filter = request.filter;
     }
 
@@ -54,7 +58,8 @@ final class TsidPrefixHistogramNodeRequest extends AbstractTransportRequest
         this.minTimestamp = in.readLong();
         this.maxTimestamp = in.readLong();
         this.bucketMillis = in.readVLong();
-        this.filter = in.readNamedWriteable(QueryBuilder.class);
+        this.metricFields = in.readStringCollectionAsList();
+        this.filter = in.readOptionalNamedWriteable(QueryBuilder.class);
     }
 
     @Override
@@ -66,7 +71,8 @@ final class TsidPrefixHistogramNodeRequest extends AbstractTransportRequest
         out.writeLong(minTimestamp);
         out.writeLong(maxTimestamp);
         out.writeVLong(bucketMillis);
-        out.writeNamedWriteable(filter);
+        out.writeStringCollection(metricFields);
+        out.writeOptionalNamedWriteable(filter);
     }
 
     @Override
@@ -111,6 +117,8 @@ final class TsidPrefixHistogramNodeRequest extends AbstractTransportRequest
                     + maxTimestamp
                     + "], bucket_millis="
                     + bucketMillis
+                    + ", metric_fields="
+                    + metricFields
                     + ", filter="
                     + filter;
             }

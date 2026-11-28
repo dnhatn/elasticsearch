@@ -44,13 +44,15 @@ public class ExpandTimeSeriesSplits extends Rule<PhysicalPlan, PhysicalPlan> {
             PhysicalPlan branch = split.child()
                 .transformUp(
                     FragmentExec.class,
-                    fragment -> new FragmentExec(
-                        fragment.source(),
-                        fragment.fragment(),
-                        rangeFilter(range, fragment.esFilter()),
-                        fragment.estimatedRowSize(),
-                        fragment.isFromViewBranch()
-                    ).withOrigin(fragment.planId())
+                    fragment -> fragment.passIdentityTo(
+                        new FragmentExec(
+                            fragment.source(),
+                            fragment.fragment(),
+                            rangeFilter(range, fragment.esFilter()),
+                            fragment.estimatedRowSize(),
+                            fragment.isFromViewBranch()
+                        )
+                    )
                 );
             branch.forEachDown(PhysicalPlan.class, PhysicalPlan::renewPlanId);
             branch.forEachDown(ExchangeExec.class, exchange -> exchange.withExchange(ExchangeRef.newExchange()));

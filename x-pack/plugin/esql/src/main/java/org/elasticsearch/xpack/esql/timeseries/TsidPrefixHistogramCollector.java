@@ -8,15 +8,20 @@
 package org.elasticsearch.xpack.esql.timeseries;
 
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
+import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
@@ -25,6 +30,7 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.GroupedActionListener;
 import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.engine.Engine;
@@ -55,21 +61,23 @@ public final class TsidPrefixHistogramCollector {
      *
      * @param concreteIndices resolved concrete index names grouped by cluster
      * @param originalIndices original index expressions grouped by cluster, used for authorization
-     * @param filter          the docs to count, such as the docs that have the queried metrics; it must not match every doc
+     * @param metricFields    the queried metrics; each prefix partition is sampled at its first doc with one of them
+     * @param filter          the other conditions of the docs to count, checked only at the sampled docs
      */
     public static void collect(
         TransportService transportService,
         CancellableTask queryTask,
         Map<String, String[]> concreteIndices,
         Map<String, OriginalIndices> originalIndices,
-        QueryBuilder filter,
+        List<String> metricFields,
+        @Nullable QueryBuilder filter,
         long minTimestamp,
         long maxTimestamp,
         long bucketMillis,
         ActionListener<TsidPrefixHistogramResponse> listener
     ) {
-        if (filter == null) {
-            listener.onFailure(new IllegalArgumentException("collecting a tsid prefix histogram requires a filter"));
+        if (metricFields.isEmpty()) {
+            listener.onFailure(new IllegalArgumentException("collecting a tsid prefix histogram requires metric fields"));
             return;
         }
         if (queryTask.notifyIfCancelled(listener)) {
@@ -96,7 +104,15 @@ public final class TsidPrefixHistogramCollector {
                 clusterListener.onFailure(new IllegalStateException("missing original index expressions for cluster [" + cluster + "]"));
                 continue;
             }
-            var request = new TsidPrefixHistogramRequest(indices, entry.getValue(), filter, minTimestamp, maxTimestamp, bucketMillis);
+            var request = new TsidPrefixHistogramRequest(
+                indices,
+                entry.getValue(),
+                metricFields,
+                filter,
+                minTimestamp,
+                maxTimestamp,
+                bucketMillis
+            );
             collectOneCluster(transportService, queryTask, clusterAlias, request, clusterListener);
         }
     }
@@ -150,8 +166,13 @@ public final class TsidPrefixHistogramCollector {
                 null,
                 null
             );
-            Query filter = context.toQuery(request.filter).query();
-            Weight weight = searcher.createWeight(searcher.rewrite(filter), ScoreMode.COMPLETE_NO_SCORES, 1f);
+            Query candidates = new BooleanQuery.Builder().add(metricFilter(request.metricFields, context), BooleanClause.Occur.FILTER)
+                .add(timeWindow(timestampType, request.minTimestamp, request.maxTimestamp), BooleanClause.Occur.FILTER)
+                .build();
+            Weight candidatesWeight = searcher.createWeight(searcher.rewrite(candidates), ScoreMode.COMPLETE_NO_SCORES, 1f);
+            Weight filterWeight = request.filter == null
+                ? null
+                : searcher.createWeight(searcher.rewrite(context.toQuery(request.filter).query()), ScoreMode.COMPLETE_NO_SCORES, 1f);
             PartitionedDocValues.PrefixPartitions partitions = null;
             for (LeafReaderContext leaf : searcher.getIndexReader().leaves()) {
                 task.ensureNotCancelled();
@@ -168,8 +189,8 @@ public final class TsidPrefixHistogramCollector {
                 if (tsid instanceof PartitionedDocValues == false) {
                     throw new IllegalStateException("shard " + shardId + " has a segment without tsid prefix");
                 }
-                Scorer scorer = weight.scorer(leaf);
-                if (scorer == null) {
+                Scorer candidatesScorer = candidatesWeight.scorer(leaf);
+                if (candidatesScorer == null) {
                     continue;
                 }
                 PartitionedDocValues partitioned = (PartitionedDocValues) tsid;
@@ -177,12 +198,22 @@ public final class TsidPrefixHistogramCollector {
                 if (partitions == null) {
                     throw new IllegalStateException("shard " + shardId + " has a segment without tsid prefix");
                 }
+                DocFilter filter = null;
+                if (filterWeight != null) {
+                    ScorerSupplier supplier = filterWeight.scorerSupplier(leaf);
+                    if (supplier == null) {
+                        continue;
+                    }
+                    // the filter is checked once per partition, so it should prefer per-doc checks over iterating its matches
+                    filter = DocFilter.of(supplier.get(partitions.numPartitions()));
+                }
                 TsidPrefixHistogram histogram = collectOneLeaf(
                     task,
                     partitions,
                     partitioned.prefixPartitionBits(),
                     leaf.reader().maxDoc(),
-                    scorer.iterator(),
+                    candidatesScorer.iterator(),
+                    filter,
                     tsid,
                     minTimestamp,
                     maxTimestamp,
@@ -199,7 +230,8 @@ public final class TsidPrefixHistogramCollector {
         PartitionedDocValues.PrefixPartitions partitions,
         int prefixBits,
         int maxDoc,
-        DocIdSetIterator matching,
+        DocIdSetIterator candidates,
+        @Nullable DocFilter filter,
         SortedDocValues tsid,
         long minTimestamp,
         long maxTimestamp,
@@ -207,7 +239,7 @@ public final class TsidPrefixHistogramCollector {
     ) throws IOException {
         assert minTimestamp <= maxTimestamp;
         final double spanMillis = TsidPrefixHistogram.timeSpanMillis(minTimestamp, maxTimestamp);
-        final long docs = matching.cost();
+        final long docs = candidates.cost();
         final int numPartitions = partitions.numPartitions();
         final int[] startDocs = partitions.startDocs();
         final int[] prefixes = new int[numPartitions];
@@ -223,12 +255,12 @@ public final class TsidPrefixHistogramCollector {
             final int startDoc = startDocs[partition];
             final int endDoc = startDoc(partitions, partition + 1, maxDoc);
             if (doc < startDoc) {
-                doc = matching.advance(startDoc);
+                doc = candidates.advance(startDoc);
             }
             if (doc == DocIdSetIterator.NO_MORE_DOCS) {
                 break;
             }
-            if (doc >= endDoc) {
+            if (doc >= endDoc || (filter != null && filter.matches(doc) == false)) {
                 continue;
             }
             final int startOrd = startDoc == lastDoc ? lastOrd : tsidOrd(tsid, startDoc, maxDoc);
@@ -253,6 +285,25 @@ public final class TsidPrefixHistogramCollector {
         return new TsidPrefixHistogram(prefixBits, prefixes, seriesMillis, size, minTimestamp, maxTimestamp, docs);
     }
 
+    /**
+     * Checks a filter at increasing docs without moving past them, so a selective filter costs one check per doc asked about
+     * rather than a scan to its next match.
+     */
+    record DocFilter(DocIdSetIterator approximation, @Nullable TwoPhaseIterator twoPhase) {
+        static DocFilter of(Scorer scorer) {
+            TwoPhaseIterator twoPhase = scorer.twoPhaseIterator();
+            return new DocFilter(twoPhase == null ? scorer.iterator() : twoPhase.approximation(), twoPhase);
+        }
+
+        boolean matches(int doc) throws IOException {
+            int current = approximation.docID();
+            if (current < doc) {
+                current = approximation.advance(doc);
+            }
+            return current == doc && (twoPhase == null || twoPhase.matches());
+        }
+    }
+
     private static int startDoc(PartitionedDocValues.PrefixPartitions partitions, int partition, int maxDoc) {
         return partition < partitions.numPartitions() ? partitions.startDocs()[partition] : maxDoc;
     }
@@ -264,6 +315,29 @@ public final class TsidPrefixHistogramCollector {
         final boolean found = tsid.advanceExact(doc);
         assert found : "every time-series doc has a _tsid";
         return tsid.ordValue();
+    }
+
+    static Query metricFilter(List<String> metricFields, SearchExecutionContext context) {
+        BooleanQuery.Builder exists = new BooleanQuery.Builder();
+        for (String field : metricFields) {
+            if (context.isFieldMapped(field)) {
+                exists.add(context.getFieldType(field).existsQuery(context), BooleanClause.Occur.SHOULD);
+            }
+        }
+        return exists.build();
+    }
+
+    /**
+     * The docs in the time window, checked against the doc values and their skipper rather than collected from the points,
+     * which would read every doc in the window.
+     */
+    private static Query timeWindow(DateFieldMapper.DateFieldType timestamp, long minMillis, long maxMillis) {
+        DateFieldMapper.Resolution resolution = timestamp.resolution();
+        long lower = resolution.convert(minMillis);
+        long withinLastMilli = resolution.convert(1) - 1;
+        long upper = resolution.convert(maxMillis);
+        upper = upper > Long.MAX_VALUE - withinLastMilli ? Long.MAX_VALUE : upper + withinLastMilli;
+        return SortedNumericDocValuesField.newSlowRangeQuery(timestamp.name(), lower, upper);
     }
 
     private static long[] timestampRange(LeafReader reader, DateFieldMapper.DateFieldType timestamp) throws IOException {

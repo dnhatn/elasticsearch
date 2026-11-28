@@ -20,6 +20,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -34,13 +35,13 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
-import org.elasticsearch.xpack.esql.plan.PlanId;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesSplit;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
+import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesSplitExec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
@@ -55,16 +56,16 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.ConfigurationTestUtils.randomConfiguration;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.SplitTimeSeriesByTsid.ESTIMATED_BYTES_PER_GROUP;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 
 public class SplitTimeSeriesByTsidTests extends ESTestCase {
 
@@ -138,9 +139,16 @@ public class SplitTimeSeriesByTsidTests extends ESTestCase {
             assertEquals(List.of(requestFilter), filter.must());
             assertEquals(List.of(new TsidPrefixRangeQueryBuilder(ranges.get(i))), filter.filter());
         }
-        Set<PlanId> first = new HashSet<>();
-        merge.children().get(0).forEachDown(p -> first.add(p.planId()));
-        merge.children().get(1).forEachDown(p -> assertFalse(first.contains(p.planId())));
+        List<PhysicalPlan> first = new ArrayList<>();
+        merge.children().get(0).forEachDown(first::add);
+        List<PhysicalPlan> second = new ArrayList<>();
+        merge.children().get(1).forEachDown(second::add);
+        assertEquals(first.size(), second.size());
+        for (int i = 0; i < first.size(); i++) {
+            assertNotEquals(first.get(i).planId(), second.get(i).planId());
+            // both copies record the node they were copied from
+            assertEquals(first.get(i).planOrigin().getLast(), second.get(i).planOrigin().getLast());
+        }
         SubPlan.Merge execution = asInstanceOf(SubPlan.Merge.class, PlannerUtils.buildSubPlan(physical));
         assertEquals(ranges.size(), execution.children().size());
     }
@@ -153,18 +161,31 @@ public class SplitTimeSeriesByTsidTests extends ESTestCase {
     }
 
     public void testHistogramFiltersAreTheQueryFilters() {
-        var metric = QueryBuilders.existsQuery("network.total_bytes_in");
-        assertEquals(1, histogramFilters(rateQuery(), null).size());
-        assertEquals(2, histogramFilters(rateQuery("WHERE cluster == \"prod\""), null).size());
-        assertEquals(2, histogramFilters(rateQuery("WHERE cluster LIKE \"*-prod\" AND network.eth0.tx > 0"), null).size());
+        assertEquals(0, histogramFilters(rateQuery(), null).size());
+        assertEquals(1, histogramFilters(rateQuery("WHERE cluster == \"prod\""), null).size());
+        assertEquals(1, histogramFilters(rateQuery("WHERE cluster LIKE \"*-prod\" AND network.eth0.tx > 0"), null).size());
         assertNull(histogramFilters(rateQuery("WHERE LENGTH(cluster) == 4"), null));
 
         var term = QueryBuilders.termQuery("cluster", "prod");
         List<QueryBuilder> withRequestFilter = histogramFilters(rateQuery(), term);
-        assertEquals(2, withRequestFilter.size());
-        assertEquals(term, withRequestFilter.get(1));
-        assertEquals(3, histogramFilters(rateQuery("WHERE pod == \"one\""), term).size());
-        assertThat(histogramFilters(rateQuery(), null).getFirst().getName(), equalTo(metric.getName()));
+        assertEquals(List.of(term), withRequestFilter);
+        assertEquals(2, histogramFilters(rateQuery("WHERE pod == \"one\""), term).size());
+    }
+
+    public void testMetricFieldsAreTheMetricsTheAggregationReads() {
+        assertEquals(List.of("network.total_bytes_in"), SplitTimeSeriesByTsid.metricFields(aggregate(rateQuery())));
+    }
+
+    public void testHistogramFiltersLeaveOutFullText() {
+        assertEquals(0, histogramFilters(rateQuery("WHERE KQL(\"cluster: prod\")"), null).size());
+        List<QueryBuilder> withoutFullText = histogramFilters(rateQuery("WHERE KQL(\"cluster: prod\") AND pod == \"one\""), null);
+        assertEquals(1, withoutFullText.size());
+        assertEquals("pod", asInstanceOf(TermQueryBuilder.class, withoutFullText.getFirst()).fieldName());
+        // a conjunct with a full-text function is left out whole, along with what it is combined with
+        assertEquals(0, histogramFilters(rateQuery("WHERE cluster LIKE (\"prod*\", \"qa*\") OR KQL(\"pod: one\")"), null).size());
+        List<QueryBuilder> likeList = histogramFilters(rateQuery("WHERE cluster LIKE (\"prod*\", \"qa*\") AND KQL(\"pod: one\")"), null);
+        assertEquals(1, likeList.size());
+        assertThat(Strings.toString(likeList.getFirst()), not(containsString("kql")));
     }
 
     public void testHistogramFiltersHaveNoSingleValueChecks() {
@@ -178,8 +199,8 @@ public class SplitTimeSeriesByTsidTests extends ESTestCase {
     public void testHistogramFiltersCarryExpressionQueriesInPlanStreams() throws IOException {
         String where = "WHERE cluster LIKE (\"prod*\", \"qa*\")";
         List<QueryBuilder> filters = histogramFilters(rateQuery(where), randomConfiguration(rateQueryText(where), Map.of()), null);
-        assertEquals(2, filters.size());
-        var filter = asInstanceOf(PlanStreamWrapperQueryBuilder.class, filters.get(1));
+        assertEquals(1, filters.size());
+        var filter = asInstanceOf(PlanStreamWrapperQueryBuilder.class, filters.getFirst());
         assertEquals("cluster", asInstanceOf(ExpressionQueryBuilder.class, filter.next()).fieldName());
         try (BytesStreamOutput out = new BytesStreamOutput()) {
             out.writeNamedWriteable(filter);

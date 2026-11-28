@@ -12,12 +12,14 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.broadcast.BroadcastRequest;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.action.ValidateActions.addValidationError;
@@ -28,12 +30,15 @@ final class TsidPrefixHistogramRequest extends BroadcastRequest<TsidPrefixHistog
     final long minTimestamp;
     final long maxTimestamp;
     final long bucketMillis;
+    final List<String> metricFields;
+    @Nullable
     final QueryBuilder filter;
 
     TsidPrefixHistogramRequest(
         OriginalIndices originalIndices,
         String[] concreteIndices,
-        QueryBuilder filter,
+        List<String> metricFields,
+        @Nullable QueryBuilder filter,
         long minTimestamp,
         long maxTimestamp,
         long bucketMillis
@@ -44,6 +49,7 @@ final class TsidPrefixHistogramRequest extends BroadcastRequest<TsidPrefixHistog
         this.minTimestamp = minTimestamp;
         this.maxTimestamp = maxTimestamp;
         this.bucketMillis = bucketMillis;
+        this.metricFields = metricFields;
         this.filter = filter;
     }
 
@@ -54,7 +60,8 @@ final class TsidPrefixHistogramRequest extends BroadcastRequest<TsidPrefixHistog
         this.minTimestamp = in.readLong();
         this.maxTimestamp = in.readLong();
         this.bucketMillis = in.readVLong();
-        this.filter = in.readNamedWriteable(QueryBuilder.class);
+        this.metricFields = in.readStringCollectionAsList();
+        this.filter = in.readOptionalNamedWriteable(QueryBuilder.class);
     }
 
     @Override
@@ -65,14 +72,15 @@ final class TsidPrefixHistogramRequest extends BroadcastRequest<TsidPrefixHistog
         out.writeLong(minTimestamp);
         out.writeLong(maxTimestamp);
         out.writeVLong(bucketMillis);
-        out.writeNamedWriteable(filter);
+        out.writeStringCollection(metricFields);
+        out.writeOptionalNamedWriteable(filter);
     }
 
     @Override
     public ActionRequestValidationException validate() {
         ActionRequestValidationException validationException = super.validate();
-        if (filter == null) {
-            validationException = addValidationError("filter is required", validationException);
+        if (metricFields.isEmpty()) {
+            validationException = addValidationError("metric fields are required", validationException);
         }
         return validationException;
     }
@@ -90,6 +98,8 @@ final class TsidPrefixHistogramRequest extends BroadcastRequest<TsidPrefixHistog
                     + maxTimestamp
                     + "], bucket_millis="
                     + bucketMillis
+                    + ", metric_fields="
+                    + metricFields
                     + ", filter="
                     + filter;
             }

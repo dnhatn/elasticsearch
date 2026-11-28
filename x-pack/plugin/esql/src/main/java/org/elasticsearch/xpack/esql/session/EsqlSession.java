@@ -883,12 +883,12 @@ public class EsqlSession {
                     SubscribableListener.<LogicalPlan>newForked(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
                         .<LogicalPlan>andThen((l, p) -> {
                             assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
-                            logicalPlanPostOptimizer.postOptimize(
-                                optimizedPlan(p, logicalPlanOptimizer, planTimeProfile),
+                            preMapper.preMapper(
+                                new Versioned<>(optimizedPlan(p, logicalPlanOptimizer, planTimeProfile), minimumVersion),
                                 planningCpu.meteredCpu(l)
                             );
                         })
-                        .<LogicalPlan>andThen((l, p) -> preMapper.preMapper(new Versioned<>(p, minimumVersion), planningCpu.meteredCpu(l)))
+                        .<LogicalPlan>andThen((l, p) -> logicalPlanPostOptimizer.postOptimize(p, planningCpu.meteredCpu(l)))
                         .<Result>andThen((l, p) -> {
                             columnMetadata.set(
                                 createColumnMetadata(

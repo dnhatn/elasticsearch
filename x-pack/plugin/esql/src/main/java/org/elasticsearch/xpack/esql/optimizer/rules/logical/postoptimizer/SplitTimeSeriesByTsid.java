@@ -20,12 +20,16 @@ import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamWrapperQueryBuilder;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPostOptimizerContext;
@@ -52,6 +56,7 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_HANDLER;
@@ -94,6 +99,11 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
         }
         TimeSeriesAggregate aggregate = splittable(plan);
         if (aggregate == null) {
+            listener.onResponse(plan);
+            return;
+        }
+        List<String> metrics = metricFields(aggregate);
+        if (metrics == null) {
             listener.onResponse(plan);
             return;
         }
@@ -140,6 +150,7 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
             context.queryTask(),
             indices,
             originalIndices,
+            metrics,
             histogramFilter(histogramFilters),
             minTimestamp,
             maxTimestamp,
@@ -264,10 +275,25 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
     }
 
     /**
-     * The filters of the docs the query reads: the request filter, the {@code WHERE} conditions, and the metrics the data
-     * nodes require to be non-null (see {@link IgnoreNullMetrics}), so the histogram counts only the series the query reads.
-     * {@code null} if the aggregation reads more than metrics or a condition can't be translated to a Lucene query: the
-     * histogram would then count series the query skips, possibly by orders of magnitude, so such queries are not split.
+     * The metrics the data nodes require at least one of (see {@link IgnoreNullMetrics}), which the histogram samples series
+     * at, or {@code null} if the aggregation reads more than metrics: the histogram would then miss the series the query reads
+     * without them.
+     */
+    @Nullable
+    static List<String> metricFields(TimeSeriesAggregate aggregate) {
+        Set<Attribute> metrics = IgnoreNullMetrics.metrics(aggregate);
+        if (metrics == null) {
+            return null;
+        }
+        return metrics.stream().map(m -> m instanceof FieldAttribute field ? field.fieldName().string() : m.name()).toList();
+    }
+
+    /**
+     * The other filters of the docs the query reads, the request filter and the {@code WHERE} conditions, so the histogram
+     * counts only the series the query reads.
+     * {@code null} if a condition can't be translated to a Lucene query: the histogram would then count series the query
+     * skips, possibly by orders of magnitude, so such queries are not split.
+     * Full-text conditions are left out, as they can be expensive; leaving out a conjunct only counts more series.
      */
     @Nullable
     static List<QueryBuilder> histogramFilters(
@@ -276,21 +302,24 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
         @Nullable QueryBuilder requestFilter,
         LucenePushdownPredicates predicates
     ) {
-        Expression metrics = IgnoreNullMetrics.metricsFilter(aggregate);
-        if (metrics == null || TranslationAware.translatable(metrics, predicates) == TranslationAware.Translatable.NO) {
-            return null;
-        }
         List<QueryBuilder> filters = new ArrayList<>();
-        filters.add(toQueryBuilder(metrics, configuration, predicates));
         if (requestFilter != null) {
             filters.add(requestFilter);
         }
         Holder<Boolean> translatable = new Holder<>(true);
         aggregate.child().forEachDown(Filter.class, filter -> {
-            if (TranslationAware.translatable(filter.condition(), predicates) == TranslationAware.Translatable.NO) {
+            List<Expression> conjuncts = Predicates.splitAnd(filter.condition())
+                .stream()
+                .filter(conjunct -> conjunct.anyMatch(e -> e instanceof FullTextFunction) == false)
+                .toList();
+            if (conjuncts.isEmpty()) {
+                return;
+            }
+            Expression condition = Predicates.combineAnd(conjuncts);
+            if (TranslationAware.translatable(condition, predicates) == TranslationAware.Translatable.NO) {
                 translatable.set(false);
             } else {
-                filters.add(toQueryBuilder(filter.condition(), configuration, predicates));
+                filters.add(toQueryBuilder(condition, configuration, predicates));
             }
         });
         return translatable.get() ? filters : null;
@@ -334,9 +363,10 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
         return false;
     }
 
+    @Nullable
     private static QueryBuilder histogramFilter(List<QueryBuilder> filters) {
-        if (filters.size() == 1) {
-            return filters.getFirst();
+        if (filters.size() <= 1) {
+            return filters.isEmpty() ? null : filters.getFirst();
         }
         BoolQueryBuilder bool = new BoolQueryBuilder();
         filters.forEach(bool::filter);

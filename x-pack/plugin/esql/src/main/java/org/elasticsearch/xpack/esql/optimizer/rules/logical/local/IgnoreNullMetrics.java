@@ -53,15 +53,28 @@ import java.util.Set;
 public final class IgnoreNullMetrics extends OptimizerRules.OptimizerRule<TimeSeriesAggregate> {
     @Override
     public LogicalPlan rule(TimeSeriesAggregate agg) {
-        Expression conditional = metricsFilter(agg);
-        if (conditional == null) {
+        Set<Attribute> metrics = metrics(agg);
+        if (metrics == null) {
             return agg;
+        }
+        Expression conditional = null;
+        for (Attribute metric : metrics) {
+            // Create an is not null check for each metric
+            if (conditional == null) {
+                conditional = new IsNotNull(agg.source(), metric);
+            } else {
+                // Join the is not null checks with OR nodes
+                conditional = new Or(agg.source(), conditional, new IsNotNull(agg.source(), metric));
+            }
         }
         return agg.replaceChild(new Filter(agg.source(), agg.child(), conditional));
     }
 
+    /**
+     * The metrics the aggregation reads, of which a row needs at least one, or {@code null} if it also reads other fields.
+     */
     @Nullable
-    public static Expression metricsFilter(TimeSeriesAggregate agg) {
+    public static Set<Attribute> metrics(TimeSeriesAggregate agg) {
         AttributeMap<Expression> aliases = aliases(agg.child());
         // Preserve expression order so equivalent plans produce the same null-filter predicate.
         Set<Attribute> metrics = new LinkedHashSet<>();
@@ -95,17 +108,7 @@ public final class IgnoreNullMetrics extends OptimizerRules.OptimizerRule<TimeSe
         if (nonMetricInput.get() || metrics.isEmpty()) {
             return null;
         }
-        Expression conditional = null;
-        for (Attribute metric : metrics) {
-            // Create an is not null check for each metric
-            if (conditional == null) {
-                conditional = new IsNotNull(agg.source(), metric);
-            } else {
-                // Join the is not null checks with OR nodes
-                conditional = new Or(agg.source(), conditional, new IsNotNull(agg.source(), metric));
-            }
-        }
-        return conditional;
+        return metrics;
     }
 
     /**
