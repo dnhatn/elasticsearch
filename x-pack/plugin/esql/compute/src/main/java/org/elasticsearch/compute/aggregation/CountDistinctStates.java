@@ -83,9 +83,9 @@ final class CountDistinctStates {
     /**
      * Adds an encoded hash to a hash table - return false if the value is in the table already.
      */
-    private static boolean addEncodedToTable(int[] table, int encoded) {
+    private static boolean addEncodedToTable(int[] table, int mask, int encoded) {
         assert encoded != 0;
-        final int mask = table.length - 1;
+        assert mask == table.length - 1;
         final int mixed = encoded * 0x9E3779B9;
         for (int slot = (mixed ^ (mixed >>> 16)) & mask;; slot = (slot + 1) & mask) {
             final int value = table[slot];
@@ -107,7 +107,7 @@ final class CountDistinctStates {
         final int[] rehashed = new int[length];
         for (int encoded : table) {
             if (encoded != 0) {
-                addEncodedToTable(rehashed, encoded);
+                addEncodedToTable(rehashed, length - 1, encoded);
             }
         }
         return rehashed;
@@ -191,7 +191,7 @@ final class CountDistinctStates {
                 return;
             }
             assert isTableFull(table, size) == false;
-            if (addEncodedToTable(table, encoded) == false) {
+            if (addEncodedToTable(table, table.length - 1, encoded) == false) {
                 return;
             }
             size++;
@@ -276,6 +276,7 @@ final class CountDistinctStates {
     /**
      * A count per group. Each group has {@link #SLOTS} inline slots: if the first slot is non-zero they hold the group's
      * hashes, otherwise the second slot is the 1-based reference to its table or registers, or 0 for a group without values.
+     * For a table, the third slot is its size and the fourth its mask, so that a probe does not wait for the table's length.
      */
     static final class GroupingState implements GroupingAggregatorState {
         private static final int SLOTS = 4; // 4 inline slots
@@ -291,7 +292,6 @@ final class CountDistinctStates {
         private int[][] inlinePages = new int[0][];
 
         private int[][] tables = new int[0][];
-        private int[] tableSizes = new int[0];
         private byte[][] registers = new byte[0][];
         private int referenceCount;
 
@@ -373,7 +373,7 @@ final class CountDistinctStates {
 
         private void add(int[] inlinePage, int slot, int reference, int encoded) {
             if (reference >= 0) {
-                addToReference(reference, encoded);
+                addToReference(inlinePage, slot, reference, encoded);
                 return;
             }
             for (int i = slot; i < slot + slots; i++) {
@@ -386,7 +386,7 @@ final class CountDistinctStates {
                     return;
                 }
             }
-            addToReference(moveToTable(inlinePage, slot, MIN_TABLE_LENGTH), encoded);
+            addToReference(inlinePage, slot, moveToTable(inlinePage, slot, MIN_TABLE_LENGTH), encoded);
         }
 
         private int moveToTable(int[] inlinePage, int slot, int tableLength) {
@@ -400,12 +400,13 @@ final class CountDistinctStates {
                 if (encoded == 0) {
                     break;
                 }
-                addEncodedToTable(table, encoded);
+                addEncodedToTable(table, tableLength - 1, encoded);
                 inlinePage[nextSlot] = 0;
             }
             tables[reference] = table;
-            tableSizes[reference] = nextSlot - slot;
             inlinePage[slot + 1] = reference + 1;
+            inlinePage[slot + 2] = nextSlot - slot;
+            inlinePage[slot + 3] = tableLength - 1;
             return reference;
         }
 
@@ -421,10 +422,9 @@ final class CountDistinctStates {
         private void growTables() {
             final int oldLength = tables.length;
             final int newLength = ArrayUtil.oversize(oldLength + 1, RamUsageEstimator.NUM_BYTES_OBJECT_REF);
-            reserve(ramOfPointers(newLength) + ramOfInts(newLength));
+            reserve(ramOfPointers(newLength));
             tables = Arrays.copyOf(tables, newLength);
-            tableSizes = Arrays.copyOf(tableSizes, newLength);
-            release(ramOfPointers(oldLength) + ramOfInts(oldLength));
+            release(ramOfPointers(oldLength));
         }
 
         private void growRegisters() {
@@ -435,7 +435,7 @@ final class CountDistinctStates {
             release(ramOfPointers(oldLength));
         }
 
-        private void addToReference(int reference, int encoded) {
+        private void addToReference(int[] inlinePage, int slot, int reference, int encoded) {
             final byte[] groupRegisters = registers[reference];
             if (groupRegisters != null) {
                 addEncodedToRegisters(groupRegisters, precision, encoded);
@@ -443,16 +443,17 @@ final class CountDistinctStates {
             }
             final int[] table = tables[reference];
             assert table != null;
-            if (addEncodedToTable(table, encoded) == false) {
+            if (addEncodedToTable(table, inlinePage[slot + 3], encoded) == false) {
                 return;
             }
-            final int size = ++tableSizes[reference];
+            final int size = ++inlinePage[slot + 2];
             if (size > threshold) {
                 moveToRegisters(reference);
             } else if (isTableFull(table, size)) {
                 final int newLength = 2 * table.length;
                 reserve(ramOfInts(newLength));
                 tables[reference] = rehash(table, newLength);
+                inlinePage[slot + 3] = newLength - 1;
                 release(ramOfInts(table.length));
             }
         }
@@ -528,7 +529,7 @@ final class CountDistinctStates {
                 reference = moveToTable(inlinePage, slot, tableLengthFor(count));
             }
             for (int i = start; i < start + count; i++) {
-                addToReference(reference, values.getInt(i));
+                addToReference(inlinePage, slot, reference, values.getInt(i));
             }
         }
 
@@ -543,7 +544,7 @@ final class CountDistinctStates {
                 return linearCounting(inlineCount(inlinePage, slot));
             }
             byte[] groupRegisters = registers[reference];
-            return groupRegisters != null ? hyperLogLog(groupRegisters, precision) : linearCounting(tableSizes[reference]);
+            return groupRegisters != null ? hyperLogLog(groupRegisters, precision) : linearCounting(inlinePage[slot + 2]);
         }
 
         void toIntermediate(Block[] blocks, int offset, IntVector selected, DriverContext driverContext) {
@@ -653,7 +654,7 @@ final class CountDistinctStates {
                     reference = moveToTable(inlinePage, slot, tableLengthFor(count));
                 }
                 while (next < end) {
-                    addToReference(reference, others[next++]);
+                    addToReference(inlinePage, slot, reference, others[next++]);
                 }
             }
         }
@@ -785,9 +786,9 @@ final class CountDistinctStates {
                     otherSizes[p] = size;
                     return;
                 }
-                final int[] others = others(p, 1 + tableSizes[reference]);
+                final int[] others = others(p, 1 + inlinePage[slot + 2]);
                 int size = otherSizes[p];
-                others[size++] = tableSizes[reference];
+                others[size++] = inlinePage[slot + 2];
                 for (int encoded : tables[reference]) {
                     if (encoded != 0) {
                         others[size++] = encoded;
